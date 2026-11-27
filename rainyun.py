@@ -492,6 +492,71 @@ def get_url_from_style(style):
     import re
     return re.search(r'url\(["\']?(.*?)["\']?\)', style).group(1)
 
+
+# 雨云积分页的 DOM 结构会变动，不要依赖写死的绝对路径。
+# 按“文字/语义”优先、旧 XPath 兜底的顺序寻找签到按钮。
+SIGN_BUTTON_LOCATORS = [
+    "//a[contains(normalize-space(.), '领取奖励')]",
+    "//button[contains(normalize-space(.), '领取奖励')]",
+    "//a[contains(normalize-space(.), '领取')]",
+    "//button[contains(normalize-space(.), '领取')]",
+    "//a[contains(normalize-space(.), '签到') and not(contains(normalize-space(.), '已签到'))]",
+    "//button[contains(normalize-space(.), '签到') and not(contains(normalize-space(.), '已签到'))]",
+    "//*[self::a or self::button][contains(@class, 'sign') or contains(@class, 'checkin') or contains(@class, 'reward')]",
+    # 兼容旧版页面结构
+    '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[2]/div/div/div/div[1]/div/div[1]/div/div[1]/div/span[2]/a',
+]
+
+POINTS_LOCATORS = [
+    # 优先找带有“积分”字样的标题/数字
+    "//h3[contains(normalize-space(.), '积分')]",
+    "//*[contains(normalize-space(.), '剩余积分')]//h3",
+    # 兼容旧版页面结构
+    '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[1]/div[1]/div/p/div/h3',
+]
+
+
+def find_sign_button(driver, By, logger_adapter):
+    """返回第一个可见的签到按钮；找不到时返回 None。"""
+    for selector in SIGN_BUTTON_LOCATORS:
+        try:
+            elements = driver.find_elements(By.XPATH, selector)
+        except Exception:
+            continue
+        for element in elements:
+            try:
+                if element.is_displayed():
+                    logger_adapter.info(f"找到签到按钮: {selector[:80]} | 文字=[{element.text.strip()}]")
+                    return element
+            except Exception:
+                continue
+    return None
+
+
+def read_points(driver, By, logger_adapter):
+    """尽力读取当前积分；读不到返回 0 并写日志，不影响签到成功判定。"""
+    for selector in POINTS_LOCATORS:
+        try:
+            for element in driver.find_elements(By.XPATH, selector):
+                text = (element.text or element.get_attribute("textContent") or "").strip()
+                match = re.search(r'(\d[\d,]*)', text)
+                if match:
+                    return int(match.group(1).replace(',', ''))
+        except Exception:
+            continue
+
+    try:
+        body_text = driver.find_element(By.TAG_NAME, "body").text
+        match = re.search(r'(?:剩余积分|积分)[^\d]{0,20}(\d[\d,]*)', body_text)
+        if match:
+            return int(match.group(1).replace(',', ''))
+    except Exception:
+        body_text = ""
+
+    logger_adapter.warning("未能从页面读取积分，本次积分记为 0")
+    return 0
+
+
 def run_checkin(account_user=None, account_pwd=None):
     modules = import_selenium_modules()
     webdriver = modules['webdriver']
@@ -589,13 +654,47 @@ def run_checkin(account_user=None, account_pwd=None):
         dismiss_modal_confirm(driver, timeout)
         dismiss_modal_confirm(driver, timeout)
         
-        earn = driver.find_element(By.XPATH,
-                                   '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[2]/div/div/div/div[1]/div/div[1]/div/div[1]/div/span[2]/a')
-        btn_text = earn.text.strip()
+        earn = find_sign_button(driver, By, logger_adapter)
+        try:
+            body_text = driver.find_element(By.TAG_NAME, "body").text
+        except Exception:
+            body_text = ""
+
+        if earn is None:
+            # 有些改版会直接移除按钮，只留下“今日已签到”文案
+            if any(keyword in body_text for keyword in ("今日已签到", "已签到", "明日再来", "已领取")):
+                logger_adapter.info("页面显示今日已签到，跳过点击")
+                current_points = read_points(driver, By, logger_adapter)
+                logger_adapter.info(f"当前剩余积分: {current_points} | 约为 {current_points / 2000:.2f} 元")
+                return {
+                    'status': True, 'msg': '今日已签到', 'points': current_points,
+                    'username': masked_user, 'retries': retry_stats['count']
+                }
+
+            logger_adapter.error("未找到签到按钮，雨云积分页结构可能已变更")
+            logger_adapter.error(f"当前页面: {driver.current_url}")
+            logger_adapter.error(f"页面文本片段: {body_text[:800]}")
+            return {
+                'status': False, 'msg': '未找到签到按钮(页面结构已变更)', 'points': 0,
+                'username': masked_user, 'retries': retry_stats['count']
+            }
+
+        try:
+            btn_text = earn.text.strip() or (earn.get_attribute("aria-label") or "").strip() or (earn.get_attribute("title") or "").strip()
+        except Exception:
+            btn_text = ""
         logger_adapter.info(f"签到按钮文字: [{btn_text}]")
-        
-        if btn_text == "领取奖励":
-            logger_adapter.info("点击领取奖励")
+
+        if any(keyword in btn_text for keyword in ("已签到", "已领取", "明日再来")):
+            logger_adapter.info(f"今日已签到（按钮显示: {btn_text}）")
+        elif any(keyword in btn_text for keyword in ("规则", "记录", "说明", "明细", "商城", "中心", "任务", "活动")):
+            logger_adapter.error(f"识别到非签到按钮，跳过点击: [{btn_text}]")
+            return {
+                'status': False, 'msg': f'按钮识别异常: {btn_text}', 'points': 0,
+                'username': masked_user, 'retries': retry_stats['count']
+            }
+        elif any(keyword in btn_text for keyword in ("领取奖励", "领取", "签到")):
+            logger_adapter.info(f"点击签到/领取按钮: [{btn_text}]")
             earn.click()
             state = wait_captcha_or_modal(driver, timeout)
             if state == "captcha":
@@ -610,11 +709,13 @@ def run_checkin(account_user=None, account_pwd=None):
             else:
                 logger_adapter.info("未触发验证码")
         else:
-            logger_adapter.info(f"今日已签到（按钮显示: {btn_text}）")
+            logger_adapter.error(f"按钮文字无法识别: [{btn_text}]，跳过点击")
+            return {
+                'status': False, 'msg': f'按钮文字无法识别: {btn_text}', 'points': 0,
+                'username': masked_user, 'retries': retry_stats['count']
+            }
 
-        points_raw = driver.find_element(By.XPATH,
-                                         '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[1]/div[1]/div/p/div/h3').get_attribute("textContent")
-        current_points = int(''.join(re.findall(r'\d+', points_raw)))
+        current_points = read_points(driver, By, logger_adapter)
         logger_adapter.info(f"当前剩余积分: {current_points} | 约为 {current_points / 2000:.2f} 元")
         logger_adapter.info("签到任务执行成功！")
         return {
@@ -708,7 +809,8 @@ def parse_accounts():
 def run_all_accounts():
     import concurrent.futures
 
-    max_retries = int(os.getenv("CHECKIN_MAX_RETRIES", "2"))
+    # 兼容 workflow 里使用的 MAX_RETRIES 名称
+    max_retries = int(os.getenv("CHECKIN_MAX_RETRIES", os.getenv("MAX_RETRIES", "2")))
     max_workers = int(os.getenv("MAX_WORKERS", "3"))
     stagger_delay = int(os.getenv("MAX_DELAY", "15"))
     
@@ -842,4 +944,5 @@ if __name__ == "__main__":
     setup_sigchld_handler()
     cleanup_zombie_processes()
     
-    run_all_accounts()
+    # 全部账号失败时返回非零退出码，让 GitHub Actions 正确标记为失败
+    sys.exit(0 if run_all_accounts() else 1)
