@@ -7,7 +7,39 @@ on:
   workflow_dispatch:  # 允许手动触发
 
 jobs:
+  daily-guard:
+    name: 今日已签到检查
+    # 只拦截自动触发；手动触发永远不受限制
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - name: 检查北京时间今天是否已有成功签到
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          TODAY=$(TZ=Asia/Shanghai date +%F)
+          SINCE=$(date -u -d "$TODAY 00:00:00 +0800" +%Y-%m-%dT%H:%M:%SZ)
+          COUNT=$(gh api "repos/${{ github.repository }}/actions/workflows/rainyun-sign.yml/runs?status=success&per_page=100" \
+            | jq --arg since "$SINCE" --argjson runid "$RUN_ID" \
+              '[.workflow_runs[] | select(.created_at >= $since and .id != $runid)] | length')
+          echo "北京时间 $TODAY 起（UTC $SINCE）已有 $COUNT 次成功签到"
+          if [ "$COUNT" -gt 0 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
   sign-in:
+    needs: daily-guard
+    # 已有成功签到则跳过本次自动运行；手动触发不受限制
+    if: ${{ github.event_name != 'schedule' || needs.daily-guard.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     permissions:
       actions: write  # 允许删除缓存
